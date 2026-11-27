@@ -29,6 +29,56 @@ const db = mongoClient.db("studionest");
 
 const studioCollection = db.collection("studios");
 const bookingCollection = db.collection("bookings");
+const bookingSlotCollection = db.collection("bookingSlots");
+const reviewCollection = db.collection("reviews");
+
+// A unique slot key makes double booking impossible at database level
+await bookingSlotCollection.createIndex({ slotKey: 1 }, { unique: true });
+
+// One review per user for each studio
+await reviewCollection.createIndex(
+  { studioId: 1, userId: 1 },
+  { unique: true }
+);
+
+// ===================================
+// BOOKING HELPERS
+// ===================================
+
+const SLOT_MS = 15 * 60 * 1000;
+const MAX_BOOKING_HOURS = 12;
+
+// Returns valid dates aligned to the 15-minute grid, or null
+const parseBookingDates = (startAt, endAt) => {
+  const startDate = new Date(startAt);
+  const endDate = new Date(endAt);
+
+  const isAligned = [startDate, endDate].every(
+    (date) => !Number.isNaN(date.getTime()) && date.getTime() % SLOT_MS === 0
+  );
+
+  const duration = endDate - startDate;
+
+  if (
+    !isAligned ||
+    duration <= 0 ||
+    duration > MAX_BOOKING_HOURS * 60 * 60 * 1000
+  ) {
+    return null;
+  }
+
+  return { startDate, endDate };
+};
+
+const getSlotKeys = (studioId, startDate, endDate) => {
+  const keys = [];
+
+  for (let time = startDate.getTime(); time < endDate.getTime(); time += SLOT_MS) {
+    keys.push(`${studioId}_${time}`);
+  }
+
+  return keys;
+};
 
 // ===================================
 // VERIFY BETTER AUTH JWT
@@ -141,6 +191,8 @@ app.patch("/api/studios/:id", verifyToken, async (req, res) => {
   delete data._id;
   delete data.hostId;
   delete data.hostEmail;
+  delete data.rating;
+  delete data.reviewCount;
 
   const result = await studioCollection.updateOne(
     {
@@ -180,7 +232,100 @@ app.delete("/api/studios/:id", verifyToken, async (req, res) => {
     });
   }
 
+  await reviewCollection.deleteMany({ studioId: id });
+
   res.send({ message: "Studio deleted successfully!" });
+});
+
+// ===================================
+// REVIEW ROUTES
+// ===================================
+
+// Get studio reviews
+app.get("/api/studios/:id/reviews", async (req, res) => {
+  const { id } = req.params;
+
+  if (!ObjectId.isValid(id)) {
+    return res.status(400).send({ msg: "Invalid studio ID." });
+  }
+
+  const result = await reviewCollection
+    .find({ studioId: id })
+    .sort({ createdAt: -1 })
+    .toArray();
+
+  res.send(result);
+});
+
+// Add or update my review
+app.post("/api/studios/:id/reviews", verifyToken, async (req, res) => {
+  const { id } = req.params;
+  const rating = Number(req.body.rating);
+  const comment = req.body.comment?.trim();
+
+  if (!ObjectId.isValid(id)) {
+    return res.status(400).send({ msg: "Invalid studio ID." });
+  }
+
+  if (!Number.isInteger(rating) || rating < 1 || rating > 5 || !comment) {
+    return res.status(400).send({
+      msg: "Please provide a rating between 1 and 5 and a comment.",
+    });
+  }
+
+  const studio = await studioCollection.findOne({
+    _id: new ObjectId(id),
+  });
+
+  if (!studio) {
+    return res.status(404).send({ msg: "Studio not found." });
+  }
+
+  if (studio.hostId === req.user.sub) {
+    return res.status(403).send({
+      msg: "You cannot review your own studio.",
+    });
+  }
+
+  await reviewCollection.updateOne(
+    { studioId: id, userId: req.user.sub },
+    {
+      $set: {
+        rating,
+        comment,
+        userName: req.user.name || "Anonymous",
+        updatedAt: new Date(),
+      },
+      $setOnInsert: { createdAt: new Date() },
+    },
+    { upsert: true }
+  );
+
+  // Recalculate the studio rating from all reviews
+  const [stats] = await reviewCollection
+    .aggregate([
+      { $match: { studioId: id } },
+      {
+        $group: {
+          _id: null,
+          average: { $avg: "$rating" },
+          count: { $sum: 1 },
+        },
+      },
+    ])
+    .toArray();
+
+  await studioCollection.updateOne(
+    { _id: new ObjectId(id) },
+    {
+      $set: {
+        rating: Number(stats.average.toFixed(1)),
+        reviewCount: stats.count,
+      },
+    }
+  );
+
+  res.status(201).send({ message: "Review submitted successfully!" });
 });
 
 // ===================================
@@ -191,35 +336,24 @@ app.delete("/api/studios/:id", verifyToken, async (req, res) => {
 app.post("/api/bookings/check-availability", async (req, res) => {
   const { studioId, startAt, endAt } = req.body;
 
-  if (
-    !studioId ||
-    !startAt ||
-    !endAt ||
-    !ObjectId.isValid(studioId)
-  ) {
+  if (!studioId || !ObjectId.isValid(studioId)) {
     return res.status(400).send({
       msg: "Invalid booking information.",
     });
   }
 
-  const startDate = new Date(startAt);
-  const endDate = new Date(endAt);
+  const dates = parseBookingDates(startAt, endAt);
 
-  if (
-    Number.isNaN(startDate.getTime()) ||
-    Number.isNaN(endDate.getTime()) ||
-    endDate <= startDate
-  ) {
+  if (!dates) {
     return res.status(400).send({
       msg: "Invalid booking dates.",
     });
   }
 
-  const conflict = await bookingCollection.findOne({
-    studioId,
-    status: "Confirmed",
-    startAt: { $lt: endDate },
-    endAt: { $gt: startDate },
+  const conflict = await bookingSlotCollection.findOne({
+    slotKey: {
+      $in: getSlotKeys(studioId, dates.startDate, dates.endDate),
+    },
   });
 
   res.send({
@@ -231,31 +365,21 @@ app.post("/api/bookings/check-availability", async (req, res) => {
 app.post("/api/bookings", verifyToken, async (req, res) => {
   const { studioId, startAt, endAt } = req.body;
 
-  if (
-    !studioId ||
-    !ObjectId.isValid(studioId) ||
-    !startAt ||
-    !endAt
-  ) {
+  if (!studioId || !ObjectId.isValid(studioId)) {
     return res.status(400).send({
       msg: "Invalid booking information.",
     });
   }
 
-  const startDate = new Date(startAt);
-  const endDate = new Date(endAt);
-  const currentDate = new Date();
+  const dates = parseBookingDates(startAt, endAt);
 
-  if (
-    Number.isNaN(startDate.getTime()) ||
-    Number.isNaN(endDate.getTime()) ||
-    startDate <= currentDate ||
-    endDate <= startDate
-  ) {
+  if (!dates || dates.startDate <= new Date()) {
     return res.status(400).send({
       msg: "Please select valid future booking hours.",
     });
   }
+
+  const { startDate, endDate } = dates;
 
   // Find studio
   const studio = await studioCollection.findOne({
@@ -265,6 +389,12 @@ app.post("/api/bookings", verifyToken, async (req, res) => {
   if (!studio) {
     return res.status(404).send({
       msg: "Studio not found.",
+    });
+  }
+
+  if (studio.hostId === req.user.sub) {
+    return res.status(403).send({
+      msg: "You cannot book your own studio.",
     });
   }
 
@@ -280,22 +410,32 @@ app.post("/api/bookings", verifyToken, async (req, res) => {
   const duration = (endDate - startDate) / (1000 * 60 * 60);
   const totalAmount = Number((duration * hourlyRate).toFixed(2));
 
-  // Check confirmed booking conflicts again
-  const conflict = await bookingCollection.findOne({
-    studioId,
-    status: "Confirmed",
-    startAt: { $lt: endDate },
-    endAt: { $gt: startDate },
-  });
+  // Reserve every time slot atomically. A duplicate key means a conflict.
+  const bookingId = new ObjectId();
 
-  if (conflict) {
-    return res.status(409).send({
-      msg: "This studio is already booked for the selected time.",
-    });
+  const slots = getSlotKeys(studioId, startDate, endDate).map((slotKey) => ({
+    slotKey,
+    studioId,
+    bookingId,
+  }));
+
+  try {
+    await bookingSlotCollection.insertMany(slots);
+  } catch (error) {
+    await bookingSlotCollection.deleteMany({ bookingId });
+
+    if (error.code === 11000) {
+      return res.status(409).send({
+        msg: "This studio is already booked for the selected time.",
+      });
+    }
+
+    throw error;
   }
 
   // Save booking
   const booking = {
+    _id: bookingId,
     studioId,
     studioTitle: studio.title,
     studioImage: studio.image || "",
@@ -311,11 +451,16 @@ app.post("/api/bookings", verifyToken, async (req, res) => {
     createdAt: new Date(),
   };
 
-  const result = await bookingCollection.insertOne(booking);
+  try {
+    await bookingCollection.insertOne(booking);
+  } catch (error) {
+    await bookingSlotCollection.deleteMany({ bookingId });
+    throw error;
+  }
 
   res.status(201).send({
     message: "Booking request submitted successfully!",
-    insertedId: result.insertedId,
+    insertedId: bookingId,
   });
 });
 
@@ -354,6 +499,9 @@ app.patch("/api/bookings/:id/cancel", verifyToken, async (req, res) => {
     });
   }
 
+  // Release the reserved time slots
+  await bookingSlotCollection.deleteMany({ bookingId: new ObjectId(id) });
+
   res.send({
     message: "Booking cancelled successfully!",
   });
@@ -374,10 +522,3 @@ app.listen(PORT, () => {
 });
 
 export default app;
-
-
-
-
-
-
-
